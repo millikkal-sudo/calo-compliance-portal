@@ -81,14 +81,15 @@ async function closeDms(dmLists, skipTs, text) {
 // Department managers by tier: { 1: [slack ids], 2: [slack ids] }
 // department "*" = gets every request (all departments); "*ohc-new" = only new joiner OHC requests
 async function managersFor(market, department, isNew) {
-  const rows = await db(`dept_managers?market=eq.${encodeURIComponent(market)}&select=department,slack_user_id,tier`);
-  const t = { 1: [], 2: [] };
+  const rows = await db(`dept_managers?market=eq.${encodeURIComponent(market)}&select=department,slack_user_id,tier,manager_name`);
+  const t = { 1: [], 2: [], 3: [], names: {} };
   const want = (department || "").trim().toLowerCase();
   for (const r of rows) {
     const d = (r.department || "").trim().toLowerCase();
     if (d !== want && d !== "*" && !(isNew && d === "*ohc-new")) continue;
-    const list = t[r.tier === 2 ? 2 : 1];
+    const list = t[r.tier === 3 ? 3 : r.tier === 2 ? 2 : 1];
     if (!list.includes(r.slack_user_id)) list.push(r.slack_user_id);
+    t.names[r.slack_user_id] = (r.manager_name || "").replace(/\s*\(.*\)$/, "") || `<@${r.slack_user_id}>`;
   }
   return t;
 }
@@ -137,7 +138,8 @@ async function startNewOhcRequest({ market, emp, certId }) {
     body: { certificate_id: certId, market, stage: "new", expiry_date: null, status: "sent", level } });
   const blocks = newOhcBlocks({ id: row.id, emp, handover: false, now: today() });
   const { dms, errors } = await dmUsers(first, `New joiner needs an OHC: ${emp.name} (${emp.employee_id})`, blocks);
-  await db(`schedule_requests?id=eq.${row.id}`, { method: "PATCH", body: { dm_messages: dms, dm_failed: errors, slack_channel: dms[0] && dms[0].channel, slack_ts: dms[0] && dms[0].ts } });
+  const cc = await sendCc(tiers[3].filter(id => !first.includes(id)), { emp, what: "🆕 new joiner OHC appointment", bookers: first, names: tiers.names });
+  await db(`schedule_requests?id=eq.${row.id}`, { method: "PATCH", body: { dm_messages: [...dms, ...cc.dms], dm_failed: [...errors, ...cc.errors], slack_channel: dms[0] && dms[0].channel, slack_ts: dms[0] && dms[0].ts } });
   if (!dms.length) throw new Error("no manager could be messaged: " + errors.map(e => `${e.user}: ${e.error}`).join("; "));
   return `sent to ${dms.length} manager${dms.length === 1 ? "" : "s"}`;
 }
@@ -158,4 +160,18 @@ const TIME_OPTIONS = (() => {
 })();
 const timeSelect = () => ({ type: "static_select", action_id: "book_time", placeholder: { type: "plain_text", text: "Choose a time" }, options: TIME_OPTIONS });
 
-module.exports = { fmtTime, TIME_OPTIONS, timeSelect, managersFor, dmUsers, newOhcBlocks, startNewOhcRequest, db, slack, postToThread, closeDms, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS };
+// CC copy: same details, no buttons; it updates to "Scheduled by…" when someone books
+function ccBlocks({ emp, what, bookers, names }) {
+  const to = bookers.map(id => (names && names[id]) || `<@${id}>`).join(", ");
+  return [{ type: "section", text: { type: "mrkdwn", text:
+    `📋 *FYI (CC)* · booking request sent to *${to}*\n*${emp.name}* (${emp.employee_id}, ${emp.department}) · ${what}\nNo action needed. This message updates when it's booked.` } }];
+}
+async function sendCc(ccUsers, ctx) {
+  const out = { dms: [], errors: [] };
+  if (!ccUsers || !ccUsers.length) return out;
+  const r = await dmUsers(ccUsers, `FYI: booking request for ${ctx.emp.name}`, ccBlocks(ctx));
+  r.dms.forEach(d => d.cc = true);
+  return r;
+}
+
+module.exports = { ccBlocks, sendCc, fmtTime, TIME_OPTIONS, timeSelect, managersFor, dmUsers, newOhcBlocks, startNewOhcRequest, db, slack, postToThread, closeDms, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS };
