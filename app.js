@@ -1465,7 +1465,7 @@ function renderSlackRequests() {
     const c = r.certificates || {}; const e = c.employees || {};
     const label = CERTIFICATES[c.type] ? CERTIFICATES[c.type].label : (c.type || "").toUpperCase();
     const what = r.stage === "new" ? `🆕 New joiner ${label}` : `${label} renewal · expires ${fmtDate(r.expiry_date)}`;
-    const sent = (r.dm_messages || []).map(d => `<span class="dm ok" title="Delivered ${when(r.sent_at)}">✓ ${who(d.user)}</span>`)
+    const sent = (r.dm_messages || []).map(d => `<span class="dm ok${d.cc ? " cc" : ""}" title="${d.cc ? "CC copy, " : ""}Delivered ${when(r.sent_at)}">✓ ${who(d.user)}${d.cc ? " (CC)" : ""}</span>`)
       .concat((r.dm_failed || []).map(d => `<span class="dm fail" title="${escHtml(d.error || "")}">✗ ${who(d.user)}</span>`)).join(" ");
     const stage = r.status === "sent" ? (r.level === 2 ? "Backup" : "Leads") : r.status === "escalated" || r.status === "declined" ? "HR" : r.level === 2 ? "Backup" : "Leads";
     let status;
