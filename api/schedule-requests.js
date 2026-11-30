@@ -5,7 +5,7 @@
 //   HR gets it in the monthly thread.
 // Everyone who has the DM can still answer until someone does; first answer wins.
 // Test in a browser: /api/schedule-requests?key=CRON_SECRET&dry=1  -> lists what would happen, sends nothing
-const { timeSelect, db, slack, postToThread, closeDms, newOhcBlocks, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
+const { sendCc, timeSelect, db, slack, postToThread, closeDms, newOhcBlocks, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
 const WAIT_MS = 46 * 3600e3; // "48 hours" measured between two 9am runs, with slack for timing drift
 
 function requestBlocks({ id, emp, type, expiry, days, handover, now }) {
@@ -47,28 +47,33 @@ module.exports = async (req, res) => {
   const out = { date: now, firstAsk: [], newJoinerOhc: [], passedToBackup: [], toHR: [], alreadyBookedInPortal: [], noManager: [], errors: [] };
 
   try {
-    const managers = await db("dept_managers?select=market,department,slack_user_id,tier");
+    const managers = await db("dept_managers?select=market,department,slack_user_id,tier,manager_name");
+    const mgrNames = {}; managers.forEach(m => { mgrNames[m.slack_user_id] = (m.manager_name || "").replace(/\s*\(.*\)$/, ""); });
     for (const market of ["UAE", "Qatar"]) {
       const tiers = new Map(); // department -> { 1: [ids], 2: [ids] }
       for (const m of managers.filter(x => x.market === market)) {
         const k = m.department.trim().toLowerCase();
-        const t = tiers.get(k) || { 1: [], 2: [] };
-        t[m.tier === 2 ? 2 : 1].push(m.slack_user_id); tiers.set(k, t);
+        const t = tiers.get(k) || { 1: [], 2: [], 3: [] };
+        t[m.tier === 3 ? 3 : m.tier === 2 ? 2 : 1].push(m.slack_user_id); tiers.set(k, t);
       }
       if (!tiers.size) continue; // market not switched on yet
       // "*" rows (e.g. HSE) are added to every department's list
-      const everyone = tiers.get("*") || { 1: [], 2: [] };
+      const everyone = tiers.get("*") || { 1: [], 2: [], 3: [] };
       const tierOf = dept => {
-        const t = tiers.get((dept || "").trim().toLowerCase()) || { 1: [], 2: [] };
-        const merge = (a, b) => [...new Set([...a, ...b])];
-        return { 1: merge(t[1], everyone[1]), 2: merge(t[2], everyone[2]).filter(id => !merge(t[1], everyone[1]).includes(id)) };
+        const t = tiers.get((dept || "").trim().toLowerCase()) || { 1: [], 2: [], 3: [] };
+        const merge = (a, b) => [...new Set([...a, ...(b || [])])];
+        const first = merge(t[1], everyone[1]);
+        const backup = merge(t[2], everyone[2]).filter(id => !first.includes(id));
+        const cc = merge(t[3], everyone[3]).filter(id => !first.includes(id) && !backup.includes(id));
+        return { 1: first, 2: backup, 3: cc };
       };
 
       // ── 1. Move along open requests that waited 48h ───────────────────────────
       const cutoff = new Date(Date.now() - WAIT_MS).toISOString();
-      const open = await db(`schedule_requests?select=id,level,stage,expiry_date,dm_messages,dm_failed,certificate_id,certificates(type,issue_date,scheduled_date,employees(name,employee_id,department))&market=eq.${market}&status=eq.sent&level_at=lt.${cutoff}`);
+      const open = await db(`schedule_requests?select=id,level,stage,note,expiry_date,dm_messages,dm_failed,certificate_id,certificates(type,issue_date,scheduled_date,employees(name,employee_id,department))&market=eq.${market}&status=eq.sent&level_at=lt.${cutoff}`);
       for (const r of open) {
         const c = r.certificates || {}; const e = c.employees || {}; const label = CERT_LABELS[c.type] || (c.type || "").toUpperCase();
+        if (r.note === "test") continue; // test requests never move on to backup or HR
         const isNew = r.stage === "new";
         const who = isNew ? `${e.name} · new joiner OHC` : `${e.name} · ${(c.type || "").toUpperCase()} · expires ${fmt(r.expiry_date)}`;
         try {
@@ -116,6 +121,7 @@ module.exports = async (req, res) => {
       for (const c of certs) {
         if (existing.some(r => r.certificate_id === c.id && r.expiry_date === c.expiry_date)) continue; // chain already running or finished
         const emp = empById.get(c.employee_id); if (!emp) continue;
+        if (String(emp.employee_id || "").startsWith("TEST-")) continue; // test data is never sent to real supervisors
         const who = `${emp.name} · ${c.type.toUpperCase()} · expires ${fmt(c.expiry_date)}`;
         const t = tierOf(emp.department);
         const first = t[1].length ? t[1] : t[2];
@@ -131,7 +137,9 @@ module.exports = async (req, res) => {
             body: { certificate_id: c.id, market, stage: "14", expiry_date: c.expiry_date, status: "sent", level } });
           const blocks = requestBlocks({ id: row.id, emp, type: c.type, expiry: c.expiry_date, days: daysBetween(now, c.expiry_date), handover: false, now });
           const dms = await dmAll(first, `Renewal date needed: ${emp.name} · ${c.type.toUpperCase()} expires ${fmt(c.expiry_date)}`, blocks, who, out);
-          await db(`schedule_requests?id=eq.${row.id}`, { method: "PATCH", body: { dm_messages: dms, dm_failed: dms.failed, slack_channel: dms[0] && dms[0].channel, slack_ts: dms[0] && dms[0].ts } });
+          const cc = await sendCc(t[3], { emp, what: `${CERT_LABELS[c.type] || c.type.toUpperCase()} renewal · expires ${fmt(c.expiry_date)}`, bookers: first, names: mgrNames });
+          cc.errors.forEach(x => out.errors.push(`${who} -> CC ${x.user}: ${x.error}`));
+          await db(`schedule_requests?id=eq.${row.id}`, { method: "PATCH", body: { dm_messages: [...dms, ...cc.dms], dm_failed: [...dms.failed, ...cc.errors], slack_channel: dms[0] && dms[0].channel, slack_ts: dms[0] && dms[0].ts } });
           if (!dms.length) throw new Error("no manager could be messaged");
           out.firstAsk.push(who);
         } catch (e) { out.errors.push(`${who}: ${e.message}`); }
