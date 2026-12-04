@@ -1526,6 +1526,7 @@ function renderAll() {
   ensureNewEmployeeButton();
   renderDepartmentOptions();
   ensureSlackRequestsView(); if (!slackReqCache) loadSlackRequests();
+  ensureSessionsView(); if (sessionsCache) renderSessions();
   renderDeptFilterOptions(); renderDashboard();
   CERT_TYPES.forEach(renderSectionRows);
 }
@@ -2116,3 +2117,151 @@ sb.auth.onAuthStateChange(async (event, sbSession) => {
     render();
   }
 });
+
+// ── Group training sessions (BFS, FSC, FAC, PIC) ─────────────────────────────
+const SESSION_TYPES = { UAE: ["bfs", "fsc", "fac", "pic"] };
+const SESSION_ADMINS = ["m.illikkal@calo.app"];
+const canManageSessions = () => Boolean(session && SESSION_ADMINS.includes((session.email || "").toLowerCase()));
+const sessionTypes = () => SESSION_TYPES[MARKET] || [];
+let sessionsCache = null, openRosterId = null;
+
+function ensureSessionsView() {
+  if (!sessionTypes().length || document.getElementById("sessions")) return;
+  const after = document.querySelector('.nav-tab[data-view="requests"]') || document.querySelector('.nav-tab[data-view="dashboard"]');
+  const host = document.getElementById("dashboard")?.parentElement;
+  if (!after || !host) return;
+  const tab = document.createElement("button");
+  tab.className = "nav-tab"; tab.type = "button"; tab.dataset.view = "sessions"; tab.textContent = "🎓 Sessions";
+  after.insertAdjacentElement("afterend", tab);
+  tab.addEventListener("click", () => { showView("sessions"); loadSessions(); });
+  const times = [];
+  for (let m = 7 * 60; m <= 18 * 60; m += 30) times.push(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
+  const sec = document.createElement("section");
+  sec.id = "sessions"; sec.className = "view";
+  sec.innerHTML = `
+    <div class="section-heading"><div><h2>Training sessions</h2>
+      <p>Supervisors pick one of these in Slack instead of a free date. People due within 14 days are only asked once an open session exists.</p></div>
+      <button id="sesRefresh" class="secondary-btn" type="button">Refresh</button></div>
+    ${canManageSessions() ? `<section class="panel"><form id="sesForm" class="employee-quick-form">
+      <label>Certificate<select name="type" required>${sessionTypes().map(t => `<option value="${t}">${escHtml(CERTIFICATES[t].label)}</option>`).join("")}</select></label>
+      <label>Date<input type="date" name="date" required min="${new Date().toISOString().slice(0, 10)}"></label>
+      <label>Start time<select name="time" required>${times.map(t => `<option value="${t}"${t === "09:00" ? " selected" : ""}>${fmtTime12(t)}</option>`).join("")}</select></label>
+      <label>Room<input name="room" placeholder="e.g. Training Room" maxlength="60"></label>
+      <label>Seats<input type="number" name="capacity" min="1" max="200" value="15" required></label>
+      <button class="primary-btn" type="submit">Create session</button>
+    </form></section>` : ""}
+    <section class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>Session</th><th>Certificate</th><th>Seats</th><th>Status</th><th></th></tr></thead>
+      <tbody id="sesRows"><tr><td colspan="5" class="empty-state">Loading...</td></tr></tbody>
+    </table></div></section>
+    <section class="panel"><div class="section-heading" style="padding:16px 18px 0"><div><h2 style="font-size:16px">Needs a session</h2>
+      <p>Expired or expiring within 30 days and not booked yet. Use this to size the next session.</p></div></div>
+      <div id="sesNeeds" style="padding:0 18px 16px"></div></section>`;
+  host.appendChild(sec);
+  sec.querySelector("#sesRefresh").addEventListener("click", loadSessions);
+  sec.querySelector("#sesForm")?.addEventListener("submit", createSession);
+  sec.querySelector("#sesRows").addEventListener("click", onSessionAction);
+}
+
+async function loadSessions() {
+  ensureSessionsView();
+  const since = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+  const { data, error } = await sb.from("training_sessions")
+    .select("id,cert_type,session_date,start_time,room,capacity,status,session_enrollments(id,certificate_id,employee_id,attended,enrolled_by)")
+    .eq("market", MARKET).gte("session_date", since).neq("status", "cancelled")
+    .order("session_date", { ascending: true }).order("start_time", { ascending: true });
+  sessionsCache = error ? { error: error.message, list: [] } : { list: data || [] };
+  renderSessions();
+}
+
+function renderSessions() {
+  const rows = document.getElementById("sesRows"); if (!rows || !sessionsCache) return;
+  const empName = id => state.employees.find(e => e.id === id) || { name: "Unknown", employeeId: "", department: "" };
+  const today = new Date().toISOString().slice(0, 10);
+  const admin = canManageSessions();
+  if (sessionsCache.error) rows.innerHTML = `<tr><td colspan="5" class="empty-state">Could not load sessions: ${escHtml(sessionsCache.error)}</td></tr>`;
+  else if (!sessionsCache.list.length) rows.innerHTML = `<tr><td colspan="5" class="empty-state">No sessions yet.</td></tr>`;
+  else rows.innerHTML = sessionsCache.list.map(s => {
+    const n = s.session_enrollments.length, past = s.session_date <= today;
+    const status = s.status === "done" ? `<span class="badge neutral">Done</span>` : s.status === "closed" ? `<span class="badge watch">Closed</span>`
+      : n >= s.capacity ? `<span class="badge warn">Full</span>` : `<span class="badge good">Open</span>`;
+    const acts = !admin || s.status === "done" ? "" : [
+      `<button class="secondary-btn" data-act="roster" data-id="${s.id}">${past ? "Attendance" : "Roster"}</button>`,
+      past ? "" : `<button class="secondary-btn" data-act="${s.status === "open" ? "close" : "open"}" data-id="${s.id}">${s.status === "open" ? "Close" : "Reopen"}</button>`,
+      `<button class="secondary-btn" data-act="cancel" data-id="${s.id}">Cancel</button>`].join(" ");
+    let roster = "";
+    if (openRosterId === s.id || (!admin && n)) {
+      const people = s.session_enrollments.map(en => { const e = empName(en.employee_id);
+        return `<li>${past && admin && s.status !== "done" ? `<label><input type="checkbox" data-en="${en.id}" checked> ` : ""}<strong>${escHtml(e.name)}</strong> <small class="muted">${escHtml(e.employeeId)} · ${escHtml(e.department)}${en.enrolled_by ? " · by " + escHtml(en.enrolled_by) : ""}</small>${past && admin && s.status !== "done" ? "</label>" : ""}${en.attended === false ? ' <span class="badge bad">No-show</span>' : ""}</li>`; }).join("");
+      roster = `<tr><td colspan="5"><ul class="ses-roster">${people || "<li class='muted'>Nobody enrolled yet.</li>"}</ul>
+        ${past && admin && s.status !== "done" && n ? `<button class="primary-btn" data-act="attend" data-id="${s.id}">Save attendance (ticked = attended)</button>` : ""}</td></tr>`;
+    }
+    return `<tr><td><strong>${fmtDate(s.session_date)}</strong> · ${fmtTime12(s.start_time)}${s.room ? `<br><small class="muted">${escHtml(s.room)}</small>` : ""}</td>
+      <td>${escHtml(CERTIFICATES[s.cert_type]?.label || s.cert_type)}</td><td>${n}/${s.capacity}</td><td>${status}</td><td>${acts}</td></tr>${roster}`;
+  }).join("");
+
+  const booked = new Set(sessionsCache.list.flatMap(s => s.status === "done" ? [] : s.session_enrollments.map(en => en.certificate_id)));
+  document.getElementById("sesNeeds").innerHTML = sessionTypes().map(t => {
+    const list = state.employees.filter(e => {
+      const c = e.certificates[t];
+      return c && c.expiryDate && !c.scheduledDate && !booked.has(e._certIds[t]) && daysUntil(c.expiryDate) <= 30;
+    }).sort((a, b) => a.certificates[t].expiryDate.localeCompare(b.certificates[t].expiryDate));
+    if (!list.length) return "";
+    return `<p style="margin-top:12px"><strong>${escHtml(CERTIFICATES[t].label)}</strong> · ${list.length}</p><ul class="ses-roster">${list.map(e => {
+      const d = daysUntil(e.certificates[t].expiryDate);
+      return `<li><strong>${escHtml(e.name)}</strong> <small class="muted">${escHtml(e.employeeId)} · ${escHtml(e.department)}</small> <span class="badge ${d < 0 ? "bad" : "warn"}">${d < 0 ? "Expired" : "Expires"} ${fmtDate(e.certificates[t].expiryDate)}</span></li>`; }).join("")}</ul>`;
+  }).join("") || `<p class="muted" style="margin-top:12px">Nobody needs a session right now.</p>`;
+}
+
+async function createSession(ev) {
+  ev.preventDefault();
+  const f = ev.target.elements;
+  const { error } = await sb.from("training_sessions").insert({
+    market: MARKET, cert_type: f.type.value, session_date: f.date.value, start_time: f.time.value,
+    room: f.room.value.trim(), capacity: Number(f.capacity.value), created_by: session.email,
+  });
+  if (error) { showToast(`Could not create session: ${error.message}`); return; }
+  showToast(`${CERTIFICATES[f.type.value].label} session created for ${fmtDate(f.date.value)}.`);
+  ev.target.reset(); f.time.value = "09:00"; f.capacity.value = 15;
+  loadSessions();
+}
+
+async function releaseEnrollment(en, why) {
+  await sb.from("certificates").update({ scheduled_date: null, scheduled_time: null, schedule_note: why, updated_at: new Date().toISOString() }).eq("id", en.certificate_id);
+  await sb.from("schedule_requests").delete().eq("certificate_id", en.certificate_id).eq("status", "booked");
+}
+
+async function onSessionAction(ev) {
+  const b = ev.target.closest("[data-act]"); if (!b) return;
+  const s = sessionsCache.list.find(x => x.id === b.dataset.id); if (!s) return;
+  const act = b.dataset.act;
+  try {
+    if (act === "roster") { openRosterId = openRosterId === s.id ? null : s.id; renderSessions(); return; }
+    if (act === "close" || act === "open") {
+      const { error } = await sb.from("training_sessions").update({ status: act === "close" ? "closed" : "open" }).eq("id", s.id); if (error) throw error;
+    }
+    if (act === "cancel") {
+      if (!confirm(`Cancel the ${fmtDate(s.session_date)} session? ${s.session_enrollments.length} people go back to "needs a session" and supervisors are asked again.`)) return;
+      for (const en of s.session_enrollments) await releaseEnrollment(en, "Session cancelled");
+      const { error } = await sb.from("training_sessions").update({ status: "cancelled" }).eq("id", s.id); if (error) throw error;
+      await sb.from("session_enrollments").delete().eq("session_id", s.id);
+    }
+    if (act === "attend") {
+      const ticked = new Set([...document.querySelectorAll("#sesRows input[data-en]:checked")].map(x => x.dataset.en));
+      const years = CERTIFICATES[s.cert_type].validYears;
+      for (const en of s.session_enrollments) {
+        const came = ticked.has(en.id);
+        if (came) {
+          const { error } = await sb.from("certificates").update({ issue_date: s.session_date, expiry_date: calcExpiry(s.session_date, years),
+            scheduled_date: null, scheduled_time: null, schedule_note: null, updated_at: new Date().toISOString() }).eq("id", en.certificate_id);
+          if (error) throw error;
+        } else await releaseEnrollment(en, `No-show ${s.session_date}`);
+        await sb.from("session_enrollments").update({ attended: came }).eq("id", en.id);
+      }
+      const { error } = await sb.from("training_sessions").update({ status: "done" }).eq("id", s.id); if (error) throw error;
+      showToast(`Attendance saved: ${ticked.size} attended, ${s.session_enrollments.length - ticked.size} no-show.`);
+      openRosterId = null;
+    }
+    await loadFromSupabase(); renderAll(); loadSessions();
+  } catch (err) { showToast(`Failed: ${err.message}`); }
+}
