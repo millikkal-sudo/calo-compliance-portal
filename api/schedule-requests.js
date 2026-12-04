@@ -5,7 +5,7 @@
 //   HR gets it in the monthly thread.
 // Everyone who has the DM can still answer until someone does; first answer wins.
 // Test in a browser: /api/schedule-requests?key=CRON_SECRET&dry=1  -> lists what would happen, sends nothing
-const { sendCc, timeSelect, db, slack, postToThread, closeDms, newOhcBlocks, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
+const { isSessionType, openSessions, sessionLabel, sessionBlocks, sendCc, timeSelect, db, slack, postToThread, closeDms, newOhcBlocks, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
 const WAIT_MS = 46 * 3600e3; // "48 hours" measured between two 9am runs, with slack for timing drift
 
 function requestBlocks({ id, emp, type, expiry, days, handover, now }) {
@@ -44,10 +44,11 @@ module.exports = async (req, res) => {
   if (!secret || (req.headers.authorization !== `Bearer ${secret}` && url.searchParams.get("key") !== secret)) return res.status(401).send("Unauthorized");
   const dry = url.searchParams.get("dry") === "1";
   const now = today();
-  const out = { date: now, firstAsk: [], newJoinerOhc: [], passedToBackup: [], toHR: [], alreadyBookedInPortal: [], noManager: [], errors: [] };
+  const out = { date: now, needsSession: [], rosters: [], firstAsk: [], newJoinerOhc: [], passedToBackup: [], toHR: [], alreadyBookedInPortal: [], noManager: [], errors: [] };
 
   try {
-    const managers = await db("dept_managers?select=market,department,slack_user_id,tier,manager_name");
+    const allManagers = await db("dept_managers?select=market,department,slack_user_id,tier,manager_name");
+    const managers = allManagers.filter(m => m.tier !== 4);
     const mgrNames = {}; managers.forEach(m => { mgrNames[m.slack_user_id] = (m.manager_name || "").replace(/\s*\(.*\)$/, ""); });
     for (const market of ["UAE", "Qatar"]) {
       const tiers = new Map(); // department -> { 1: [ids], 2: [ids] }
@@ -66,6 +67,11 @@ module.exports = async (req, res) => {
         const backup = merge(t[2], everyone[2]).filter(id => !first.includes(id));
         const cc = merge(t[3], everyone[3]).filter(id => !first.includes(id) && !backup.includes(id));
         return { 1: first, 2: backup, 3: cc };
+      };
+
+      const escalationManagers = dept => {
+        const d = (dept || "").trim().toLowerCase();
+        return [...new Set(allManagers.filter(m => m.market === market && (m.tier === 3 || m.tier === 4) && [d, "*"].includes(m.department.trim().toLowerCase())).map(m => m.slack_user_id))];
       };
 
       // ── 1. Move along open requests that waited 48h ───────────────────────────
@@ -90,11 +96,14 @@ module.exports = async (req, res) => {
             out.alreadyBookedInPortal.push(who); continue;
           }
           const backup = tierOf(e.department)[2];
-          if (r.level === 1 && backup.length) {
+          const sessions = !isNew && isSessionType(market, c.type) ? await openSessions(market, c.type) : null;
+          if (r.level === 1 && backup.length && !(sessions && !sessions.length)) {
             if (dry) { out.passedToBackup.push(`${who} -> ${backup.length} backup`); continue; }
             const blocks = isNew
               ? newOhcBlocks({ id: r.id, emp: e, handover: true, now })
-              : requestBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: daysBetween(now, r.expiry_date), handover: true, now });
+              : sessions
+                ? sessionBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: daysBetween(now, r.expiry_date), handover: true, sessions })
+                : requestBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: daysBetween(now, r.expiry_date), handover: true, now });
             const dms = await dmAll(backup, isNew ? `New joiner needs an OHC (passed to you): ${e.name}` : `Renewal date needed (passed to you): ${e.name} · ${(c.type || "").toUpperCase()}`, blocks, who, out);
             if (dms.length) {
               await db(`schedule_requests?id=eq.${r.id}`, { method: "PATCH", body: { level: 2, level_at: new Date().toISOString(), dm_messages: [...(r.dm_messages || []), ...dms], dm_failed: [...(r.dm_failed || []), ...dms.failed] } });
@@ -102,6 +111,13 @@ module.exports = async (req, res) => {
             }
           }
           if (dry) { out.toHR.push(who); continue; }
+          if (!isNew && r.level < 3 && isSessionType(market, c.type)) {
+            const asked = [...new Set((r.dm_messages || []).filter(d => !d.cc).map(d => d.user))];
+            const bosses = escalationManagers(e.department).filter(id => !asked.includes(id));
+            await postToThread(market, `⏰ *No session picked in 48h:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · expires ${fmt(r.expiry_date)}\n${asked.map(id => `<@${id}>`).join(" ")} please pick a session from your DM.${bosses.length ? `\ncc ${bosses.map(id => `<@${id}>`).join(" ")}` : ""}`, c.type, { tag: false });
+            await db(`schedule_requests?id=eq.${r.id}`, { method: "PATCH", body: { level: 3, level_at: new Date().toISOString() } });
+            out.toHR.push(`${who} (tagged supervisors in thread)`); continue;
+          }
           await postToThread(market, isNew
             ? `⏰ *No reply from managers in time:* new joiner *${e.name}* (${e.employee_id}, ${e.department}) needs an OHC appointment. Please arrange directly.`
             : `⏰ *No reply from managers in time:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · expires ${fmt(r.expiry_date)}. Please book directly.`, c.type);
@@ -118,6 +134,8 @@ module.exports = async (req, res) => {
       const existing = certs.length
         ? await db(`schedule_requests?select=certificate_id,expiry_date&certificate_id=in.(${certs.map(c => c.id).join(",")})`)
         : [];
+      const sessionCache = {};
+      const needs = {};
       for (const c of certs) {
         if (existing.some(r => r.certificate_id === c.id && r.expiry_date === c.expiry_date)) continue; // chain already running or finished
         const emp = empById.get(c.employee_id); if (!emp) continue;
@@ -126,6 +144,11 @@ module.exports = async (req, res) => {
         const t = tierOf(emp.department);
         const first = t[1].length ? t[1] : t[2];
         const level = t[1].length ? 1 : 2;
+        let sessions = null;
+        if (first.length && isSessionType(market, c.type)) {
+          sessions = sessionCache[c.type] = sessionCache[c.type] || await openSessions(market, c.type);
+          if (!sessions.length) { (needs[c.type] = needs[c.type] || []).push(emp); out.needsSession.push(who); continue; }
+        }
         if (dry) { (first.length ? out.firstAsk : out.noManager).push(`${who} -> ${first.length ? first.length + " manager(s)" : emp.department}`); continue; }
         try {
           if (!first.length) {
@@ -135,7 +158,9 @@ module.exports = async (req, res) => {
           }
           const [row] = await db("schedule_requests", { method: "POST", prefer: "return=representation",
             body: { certificate_id: c.id, market, stage: "14", expiry_date: c.expiry_date, status: "sent", level } });
-          const blocks = requestBlocks({ id: row.id, emp, type: c.type, expiry: c.expiry_date, days: daysBetween(now, c.expiry_date), handover: false, now });
+          const blocks = sessions
+            ? sessionBlocks({ id: row.id, emp, type: c.type, expiry: c.expiry_date, days: daysBetween(now, c.expiry_date), handover: false, sessions })
+            : requestBlocks({ id: row.id, emp, type: c.type, expiry: c.expiry_date, days: daysBetween(now, c.expiry_date), handover: false, now });
           const dms = await dmAll(first, `Renewal date needed: ${emp.name} · ${c.type.toUpperCase()} expires ${fmt(c.expiry_date)}`, blocks, who, out);
           const cc = await sendCc(t[3], { emp, what: `${CERT_LABELS[c.type] || c.type.toUpperCase()} renewal · expires ${fmt(c.expiry_date)}`, bookers: first, names: mgrNames });
           cc.errors.forEach(x => out.errors.push(`${who} -> CC ${x.user}: ${x.error}`));
@@ -144,6 +169,27 @@ module.exports = async (req, res) => {
           out.firstAsk.push(who);
         } catch (e) { out.errors.push(`${who}: ${e.message}`); }
       }
+
+      if (!dry) for (const [type, list] of Object.entries(needs)) {
+        try {
+          await postToThread(market, `📅 *No open ${CERT_LABELS[type] || type.toUpperCase()} session* for ${list.length} ${list.length === 1 ? "person" : "people"} due in the next 14 days. Create a session in the portal and supervisors get asked tomorrow:\n${list.map(e => `• ${e.name} (${e.employee_id}, ${e.department})`).join("\n")}`, type);
+        } catch (err) { out.errors.push(`needs session ${type}: ${err.message}`); }
+      }
+
+      // ── 3b. Day-before roster for each session ──
+      try {
+        const tomorrow = addDays(now, 1);
+        const due = await db(`training_sessions?market=eq.${market}&session_date=eq.${tomorrow}&status=in.(open,closed)&roster_posted_at=is.null&select=id,cert_type,session_date,start_time,room,capacity,session_enrollments(employees(name,employee_id,department))`);
+        for (const s of due) {
+          const people = (s.session_enrollments || []).map(x => x.employees).filter(Boolean);
+          if (dry) { out.rosters.push(`${s.cert_type} ${sessionLabel(s)}: ${people.length}`); continue; }
+          const trainers = await db(`session_trainers?market=eq.${market}&cert_types=cs.{${s.cert_type}}&select=slack_user_id`).catch(() => []);
+          const tTags = trainers.map(t => `<@${t.slack_user_id}>`).join(" ");
+          await postToThread(market, `${tTags ? tTags + " " : ""}🗒️ *Tomorrow: ${CERT_LABELS[s.cert_type] || s.cert_type.toUpperCase()}* · ${sessionLabel(s)} · ${people.length}/${s.capacity}\n${people.length ? people.map(p => `• ${p.name} (${p.employee_id}, ${p.department})`).join("\n") : "_Nobody enrolled yet._"}`, s.cert_type);
+          await db(`training_sessions?id=eq.${s.id}`, { method: "PATCH", body: { roster_posted_at: new Date().toISOString() } });
+          out.rosters.push(`${s.cert_type} ${sessionLabel(s)}: ${people.length}`);
+        }
+      } catch (err) { out.errors.push(`roster: ${err.message}`); }
 
       // ── 3. Safety net: Emirates ID confirmed in the last 7 days but no OHC request went out ──
       if (market === "UAE") {
