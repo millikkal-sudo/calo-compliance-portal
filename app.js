@@ -246,11 +246,11 @@ async function upsertEmployee(emp) {
 // empStateId = the id stored in state (may be a local UUID not yet in DB)
 // We resolve the real DB employee id via employee_id code before inserting
 // Confirm a new joiner's Emirates ID and move them into the OHC list
-async function confirmEid(empId, auto) {
+async function confirmEid(empId, auto, ohcAvailable) {
   const emp = state.employees.find(x => x.id === empId);
   if (!emp || emp.eidConfirmed) return;
   if (!auto && !canConfirmEid()) { showToast("Only HSE can confirm Emirates ID."); return; }
-  const by = auto ? "auto: has OHC" : (session && session.email) || "";
+  const by = auto ? "auto: has OHC" : ohcAvailable ? `auto: OHC available (${(session && session.email) || ""})` : (session && session.email) || "";
   const { error } = await sb.from("employees").update({ eid_confirmed: true, eid_confirmed_at: new Date().toISOString(), eid_confirmed_by: by }).eq("id", emp.id);
   if (error) throw error;
   emp.eidConfirmed = true; emp.eidConfirmedAt = new Date().toISOString();
@@ -263,7 +263,7 @@ async function confirmEid(empId, auto) {
       if (emp._certPresence) emp._certPresence.add(t);
     }
   }
-  if (auto) return "";
+  if (auto || ohcAvailable) return "";
   // Ask the supervisors on Slack to pick an OHC appointment date (next 14 days)
   try {
     const { data } = await sb.auth.getSession();
@@ -1711,6 +1711,15 @@ function renderEidPanel(type, sfx) {
         } catch (err) { setSyncState("error"); nn.disabled = false; showToast(`Could not update: ${err.message}`); }
         return;
       }
+      const av = ev.target.closest("[data-ohc-available]");
+      if (av) { // already holds a valid OHC card: no Slack request, enter the card details instead
+        const emp = state.employees.find(x => x.id === av.dataset.ohcAvailable);
+        if (!emp || !canConfirmEid()) return;
+        av.disabled = true; setSyncState("syncing");
+        try { await confirmEid(emp.id, false, true); setSyncState("idle"); renderAll(); openCertModal(emp.id, type); showToast(`${emp.name} moved to OHC. Enter their OHC card details.`); }
+        catch (err) { setSyncState("error"); av.disabled = false; showToast(`Could not update: ${err.message}`); }
+        return;
+      }
       const btn = ev.target.closest("[data-confirm-eid]"); if (!btn) return;
       const emp = state.employees.find(x => x.id === btn.dataset.confirmEid);
       if (!emp || !confirm(`${emp.name} has their Emirates ID?\n\nThey'll move into the OHC list, and their supervisors get a Slack message to pick an OHC appointment date.`)) return;
@@ -1729,7 +1738,8 @@ function renderEidPanel(type, sfx) {
     <div class="table-wrap${list.length ? "" : " hidden"}"><table><thead><tr><th>Name</th><th>ID</th><th>Dept</th><th>Added</th><th></th></tr></thead><tbody>
     ${list.map(e => `<tr><td><strong>${escHtml(e.name)}</strong></td><td>${escHtml(e.employeeId)}</td><td>${escHtml(e.department)}</td>
       <td class="date-cell">${e.createdAt ? fmtDate(String(e.createdAt).slice(0, 10)) : "--"}</td>
-      <td class="eid-actions">${can ? `<button class="secondary-btn eid-btn" type="button" data-confirm-eid="${e.id}">✓ Emirates ID received</button>` : `<span class="badge neutral">Waiting</span>`}
+      <td class="eid-actions">${can ? `<button class="secondary-btn eid-btn" type="button" data-confirm-eid="${e.id}">✓ Emirates ID received</button>
+          <button class="secondary-btn eid-btn" type="button" data-ohc-available="${e.id}" title="Already has a valid OHC card: no Slack request, enter the card details">OHC available</button>` : `<span class="badge neutral">Waiting</span>`}
         ${can ? `<button class="text-btn" type="button" data-no-need="${e.id}">No need</button>` : ""}</td></tr>`).join("")}
     </tbody></table></div>
     ${noNeed.length ? `<details class="eid-noneed"><summary>Marked no need <span class="chip-count">${noNeed.length}</span></summary>
