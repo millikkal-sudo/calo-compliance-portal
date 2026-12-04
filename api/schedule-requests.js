@@ -6,6 +6,8 @@
 // Everyone who has the DM can still answer until someone does; first answer wins.
 // Test in a browser: /api/schedule-requests?key=CRON_SECRET&dry=1  -> lists what would happen, sends nothing
 const { isSessionType, openSessions, sessionLabel, sessionBlocks, sendCc, timeSelect, db, slack, postToThread, closeDms, newOhcBlocks, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
+const SMALL_GROUP = 3;
+const SESSION_WINDOW = 30;
 const WAIT_MS = 46 * 3600e3; // "48 hours" measured between two 9am runs, with slack for timing drift
 
 function requestBlocks({ id, emp, type, expiry, days, handover, now }) {
@@ -44,7 +46,7 @@ module.exports = async (req, res) => {
   if (!secret || (req.headers.authorization !== `Bearer ${secret}` && url.searchParams.get("key") !== secret)) return res.status(401).send("Unauthorized");
   const dry = url.searchParams.get("dry") === "1";
   const now = today();
-  const out = { date: now, needsSession: [], rosters: [], firstAsk: [], newJoinerOhc: [], passedToBackup: [], toHR: [], alreadyBookedInPortal: [], noManager: [], errors: [] };
+  const out = { date: now, assignInPortal: [], needsSession: [], rosters: [], firstAsk: [], newJoinerOhc: [], passedToBackup: [], toHR: [], alreadyBookedInPortal: [], noManager: [], errors: [] };
 
   try {
     const allManagers = await db("dept_managers?select=market,department,slack_user_id,tier,manager_name");
@@ -130,12 +132,19 @@ module.exports = async (req, res) => {
       // ── 2. Start the chain for certs that just entered the 14-day window ──────
       const emps = await db(`employees?select=id,name,employee_id,department&market=eq.${market}&limit=10000`);
       const empById = new Map(emps.map(e => [e.id, e]));
-      const certs = await db(`certificates?select=id,employee_id,type,expiry_date&market=eq.${market}&scheduled_date=is.null&expiry_date=gte.${now}&expiry_date=lte.${addDays(now, 14)}&limit=10000`);
+      const certs = await db(`certificates?select=id,employee_id,type,expiry_date&market=eq.${market}&scheduled_date=is.null&expiry_date=gte.${now}&expiry_date=lte.${addDays(now, SESSION_WINDOW)}&limit=10000`)
+        .then(rows => rows.filter(c => isSessionType(market, c.type) || c.expiry_date <= addDays(now, 14)));
       const existing = certs.length
         ? await db(`schedule_requests?select=certificate_id,expiry_date&certificate_id=in.(${certs.map(c => c.id).join(",")})`)
         : [];
       const sessionCache = {};
-      const needs = {};
+      const needs = {}, small = {};
+      const groupSize = {};
+      for (const c of certs) {
+        const emp = empById.get(c.employee_id); if (!emp) continue;
+        const k = `${c.type}|${(emp.department || "").trim().toLowerCase()}`;
+        groupSize[k] = (groupSize[k] || 0) + 1;
+      }
       for (const c of certs) {
         if (existing.some(r => r.certificate_id === c.id && r.expiry_date === c.expiry_date)) continue; // chain already running or finished
         const emp = empById.get(c.employee_id); if (!emp) continue;
@@ -145,6 +154,9 @@ module.exports = async (req, res) => {
         const first = t[1].length ? t[1] : t[2];
         const level = t[1].length ? 1 : 2;
         let sessions = null;
+        if (isSessionType(market, c.type) && groupSize[`${c.type}|${(emp.department || "").trim().toLowerCase()}`] <= SMALL_GROUP) {
+          (small[c.type] = small[c.type] || []).push(emp); out.assignInPortal.push(who); continue;
+        }
         if (first.length && isSessionType(market, c.type)) {
           sessions = sessionCache[c.type] = sessionCache[c.type] || await openSessions(market, c.type);
           if (!sessions.length) { (needs[c.type] = needs[c.type] || []).push(emp); out.needsSession.push(who); continue; }
@@ -170,9 +182,14 @@ module.exports = async (req, res) => {
         } catch (e) { out.errors.push(`${who}: ${e.message}`); }
       }
 
+      if (!dry) for (const [type, list] of Object.entries(small)) {
+        try {
+          await postToThread(market, `🎓 *${CERT_LABELS[type] || type.toUpperCase()}: assign in the portal* · ${list.length} due in the next ${SESSION_WINDOW} days from departments with ${SMALL_GROUP} or fewer, so supervisors aren't asked:\n${list.map(e => `• ${e.name} (${e.employee_id}, ${e.department})`).join("\n")}`, type);
+        } catch (err) { out.errors.push(`assign ${type}: ${err.message}`); }
+      }
       if (!dry) for (const [type, list] of Object.entries(needs)) {
         try {
-          await postToThread(market, `📅 *No open ${CERT_LABELS[type] || type.toUpperCase()} session* for ${list.length} ${list.length === 1 ? "person" : "people"} due in the next 14 days. Create a session in the portal and supervisors get asked tomorrow:\n${list.map(e => `• ${e.name} (${e.employee_id}, ${e.department})`).join("\n")}`, type);
+          await postToThread(market, `📅 *No open ${CERT_LABELS[type] || type.toUpperCase()} session* for ${list.length} ${list.length === 1 ? "person" : "people"} due in the next ${SESSION_WINDOW} days. Create a session in the portal and supervisors get asked tomorrow:\n${list.map(e => `• ${e.name} (${e.employee_id}, ${e.department})`).join("\n")}`, type);
         } catch (err) { out.errors.push(`needs session ${type}: ${err.message}`); }
       }
 
