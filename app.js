@@ -2198,6 +2198,7 @@ function renderSessions() {
       : n >= s.capacity ? `<span class="badge warn">Full</span>` : `<span class="badge good">Open</span>`;
     const acts = !admin || s.status === "done" ? "" : [
       `<button class="secondary-btn" data-act="roster" data-id="${s.id}">${past ? "Attendance" : "Roster"}</button>`,
+      past || !n ? "" : `<button class="secondary-btn" data-act="notify" data-id="${s.id}">📣 Notify supervisors</button>`,
       past ? "" : `<button class="secondary-btn" data-act="${s.status === "open" ? "close" : "open"}" data-id="${s.id}">${s.status === "open" ? "Close" : "Reopen"}</button>`,
       `<button class="secondary-btn" data-act="cancel" data-id="${s.id}">Cancel</button>`].join(" ");
     let roster = "";
@@ -2252,6 +2253,18 @@ async function onSessionAction(ev) {
   const act = b.dataset.act;
   try {
     if (act === "roster") { openRosterId = openRosterId === s.id ? null : s.id; renderSessions(); return; }
+    if (act === "notify") {
+      if (!confirm(`Post the ${s.session_enrollments.length} attendees of the ${fmtDate(s.session_date)} session in the Slack group thread, tagging their supervisors?`)) return;
+      b.disabled = true;
+      const { data } = await sb.auth.getSession();
+      const r = await fetch("/api/session-notify", { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${data?.session?.access_token}` },
+        body: JSON.stringify({ sessionId: s.id }) });
+      const j = await r.json().catch(() => ({}));
+      b.disabled = false;
+      showToast(r.ok ? `📣 Supervisors notified: ${j.status}.` : `Slack post failed: ${j.error || r.status}`);
+      return;
+    }
     if (act === "close" || act === "open") {
       const { error } = await sb.from("training_sessions").update({ status: act === "close" ? "closed" : "open" }).eq("id", s.id); if (error) throw error;
     }
