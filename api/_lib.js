@@ -62,9 +62,9 @@ async function hrMentions(market, certType) {
     return [...new Set(ids)].map(id => `<@${id}>`).join(" ");
   } catch (e) { return ""; } // table missing or empty: post without tags
 }
-async function postToThread(market, text, certType) {
+async function postToThread(market, text, certType, { tag = true } = {}) {
   const t = await monthThread(market);
-  const tags = await hrMentions(market, certType);
+  const tags = tag ? await hrMentions(market, certType) : "";
   await slack("chat.postMessage", { channel: t.channel, thread_ts: t.ts, text: tags ? `${tags} ${text}` : text });
 }
 
@@ -87,6 +87,7 @@ async function managersFor(market, department, isNew) {
   for (const r of rows) {
     const d = (r.department || "").trim().toLowerCase();
     if (d !== want && d !== "*" && !(isNew && d === "*ohc-new")) continue;
+    if (r.tier === 4) continue;
     const list = t[r.tier === 3 ? 3 : r.tier === 2 ? 2 : 1];
     if (!list.includes(r.slack_user_id)) list.push(r.slack_user_id);
     t.names[r.slack_user_id] = (r.manager_name || "").replace(/\s*\(.*\)$/, "") || `<@${r.slack_user_id}>`;
@@ -174,4 +175,35 @@ async function sendCc(ccUsers, ctx) {
   return r;
 }
 
-module.exports = { ccBlocks, sendCc, fmtTime, TIME_OPTIONS, timeSelect, managersFor, dmUsers, newOhcBlocks, startNewOhcRequest, db, slack, postToThread, closeDms, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS };
+const SESSION_TYPES = { UAE: ["bfs", "fsc", "fac", "pic"] };
+const isSessionType = (market, type) => (SESSION_TYPES[market] || []).includes(type);
+
+async function openSessions(market, type) {
+  const rows = await db(`training_sessions?market=eq.${encodeURIComponent(market)}&cert_type=eq.${type}&status=eq.open&session_date=gt.${today()}&order=session_date.asc,start_time.asc&select=id,session_date,start_time,room,capacity,session_enrollments(id)`);
+  return rows
+    .map(s => ({ ...s, left: s.capacity - (s.session_enrollments || []).length }))
+    .filter(s => s.left > 0)
+    .slice(0, 100);
+}
+const sessionLabel = s => `${fmtDay(s.session_date)} · ${fmtTime(s.start_time)}${s.room ? " · " + s.room : ""}`;
+
+function sessionBlocks({ id, emp, type, expiry, days, handover, sessions }) {
+  const when = days < 0 ? `*expired ${Math.abs(days)} day${days === -1 ? "" : "s"} ago*` : days === 0 ? "expires *today*" : `expires *${fmt(expiry)}* (in ${days} day${days === 1 ? "" : "s"})`;
+  const lead = handover ? "⏰ *Passed to you* · no reply from the first managers in 48 hours\n" : "";
+  const options = sessions.map(s => ({
+    text: { type: "plain_text", text: `${sessionLabel(s)} · ${s.left} seat${s.left === 1 ? "" : "s"} left`.slice(0, 75) },
+    value: s.id,
+  }));
+  return [
+    { type: "section", text: { type: "mrkdwn", text:
+      `${lead}*${emp.name}* (${emp.employee_id}, ${emp.department})\n${CERT_LABELS[type] || type.toUpperCase()} ${when}.\nPick a training session for them.` } },
+    { type: "actions", block_id: "book", elements: [
+      { type: "static_select", action_id: "book_session", placeholder: { type: "plain_text", text: "Choose a session" }, options },
+      { type: "button", action_id: "book_submit", style: "primary", text: { type: "plain_text", text: "Submit" }, value: id },
+      { type: "button", action_id: "book_nosession", text: { type: "plain_text", text: "No session fits" }, value: id },
+    ] },
+    { type: "context", elements: [{ type: "mrkdwn", text: "Calo Compliance Portal · your pick reserves a seat and marks it Scheduled" }] },
+  ];
+}
+
+module.exports = { SESSION_TYPES, isSessionType, openSessions, sessionLabel, sessionBlocks, ccBlocks, sendCc, fmtTime, TIME_OPTIONS, timeSelect, managersFor, dmUsers, newOhcBlocks, startNewOhcRequest, db, slack, postToThread, closeDms, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS };
