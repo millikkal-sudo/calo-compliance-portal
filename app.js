@@ -2171,6 +2171,7 @@ function ensureSessionsView() {
   sec.querySelector("#sesRefresh").addEventListener("click", loadSessions);
   sec.querySelector("#sesForm")?.addEventListener("submit", createSession);
   sec.querySelector("#sesRows").addEventListener("click", onSessionAction);
+  sec.querySelector("#sesNeeds").addEventListener("click", assignToSession);
 }
 
 async function loadSessions() {
@@ -2217,9 +2218,13 @@ function renderSessions() {
       return c && c.expiryDate && !c.scheduledDate && !booked.has(e._certIds[t]) && daysUntil(c.expiryDate) <= 30;
     }).sort((a, b) => a.certificates[t].expiryDate.localeCompare(b.certificates[t].expiryDate));
     if (!list.length) return "";
-    return `<p style="margin-top:12px"><strong>${escHtml(CERTIFICATES[t].label)}</strong> · ${list.length}</p><ul class="ses-roster">${list.map(e => {
+    const open = sessionsCache.list.filter(x => x.cert_type === t && x.status === "open" && x.session_date > today && x.session_enrollments.length < x.capacity);
+    const pick = admin && open.length ? `<div class="ses-assign" data-type="${t}"><select>${open.map(x => `<option value="${x.id}">${fmtDate(x.session_date)} · ${fmtTime12(x.start_time)}${x.room ? " · " + escHtml(x.room) : ""} · ${x.capacity - x.session_enrollments.length} left</option>`).join("")}</select>
+      <button class="primary-btn" type="button" data-assign="${t}">Add ticked to session</button></div>`
+      : admin ? `<p class="muted">Create a ${escHtml(CERTIFICATES[t].label)} session above to assign these people.</p>` : "";
+    return `<p style="margin-top:12px"><strong>${escHtml(CERTIFICATES[t].label)}</strong> · ${list.length}</p>${pick}<ul class="ses-roster">${list.map(e => {
       const d = daysUntil(e.certificates[t].expiryDate);
-      return `<li><strong>${escHtml(e.name)}</strong> <small class="muted">${escHtml(e.employeeId)} · ${escHtml(e.department)}</small> <span class="badge ${d < 0 ? "bad" : "warn"}">${d < 0 ? "Expired" : "Expires"} ${fmtDate(e.certificates[t].expiryDate)}</span></li>`; }).join("")}</ul>`;
+      return `<li>${admin && open.length ? `<label><input type="checkbox" data-assign-emp="${e.id}" data-type="${t}"> ` : ""}<strong>${escHtml(e.name)}</strong> <small class="muted">${escHtml(e.employeeId)} · ${escHtml(e.department)}</small> <span class="badge ${d < 0 ? "bad" : "warn"}">${d < 0 ? "Expired" : "Expires"} ${fmtDate(e.certificates[t].expiryDate)}</span>${admin && open.length ? "</label>" : ""}</li>`; }).join("")}</ul>`;
   }).join("") || `<p class="muted" style="margin-top:12px">Nobody needs a session right now.</p>`;
 }
 
@@ -2274,4 +2279,27 @@ async function onSessionAction(ev) {
     }
     await loadFromSupabase(); renderAll(); loadSessions();
   } catch (err) { showToast(`Failed: ${err.message}`); }
+}
+
+async function assignToSession(ev) {
+  const b = ev.target.closest("[data-assign]"); if (!b) return;
+  const t = b.dataset.assign;
+  const s = sessionsCache.list.find(x => x.id === b.parentElement.querySelector("select").value); if (!s) return;
+  const ids = [...document.querySelectorAll(`#sesNeeds input[data-assign-emp][data-type="${t}"]:checked`)].map(x => x.dataset.assignEmp);
+  if (!ids.length) { showToast("Tick the people to add first."); return; }
+  const left = s.capacity - s.session_enrollments.length;
+  if (ids.length > left) { showToast(`Only ${left} seat${left === 1 ? "" : "s"} left in that session.`); return; }
+  b.disabled = true;
+  try {
+    for (const id of ids) {
+      const emp = state.employees.find(e => e.id === id); const certId = emp._certIds[t];
+      const { error } = await sb.from("session_enrollments").insert({ session_id: s.id, certificate_id: certId, employee_id: id, enrolled_by: session.email, enrolled_via: "portal" });
+      if (error) throw error;
+      const { error: e2 } = await sb.from("certificates").update({ scheduled_date: s.session_date, scheduled_time: s.start_time,
+        schedule_note: `Session ${fmtDate(s.session_date)} ${fmtTime12(s.start_time)}${s.room ? " · " + s.room : ""} · assigned by ${session.email}`, updated_at: new Date().toISOString() }).eq("id", certId);
+      if (e2) throw e2;
+    }
+    showToast(`${ids.length} added to the ${fmtDate(s.session_date)} session.`);
+    await loadFromSupabase(); renderAll(); loadSessions();
+  } catch (err) { showToast(`Failed: ${err.message}`); b.disabled = false; }
 }
