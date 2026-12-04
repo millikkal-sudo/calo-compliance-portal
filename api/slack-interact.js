@@ -1,7 +1,7 @@
 // Slack Interactivity endpoint: handles the Submit / "Can't, needs HR" buttons in the manager DMs.
 // Slack app > Interactivity & Shortcuts > Request URL: https://calo-compliance-portal.vercel.app/api/slack-interact
 const crypto = require("crypto");
-const { sessionLabel, today, fmtTime, db, postToThread, closeDms, fmt, fmtDay, CERT_LABELS } = require("./_lib");
+const { sessionLabel, today, addDays, fmtTime, db, postToThread, closeDms, fmt, fmtDay, CERT_LABELS } = require("./_lib");
 // Slack needs an answer within 3 seconds, so we reply at once and finish the booking in the background
 let waitUntil = null;
 try { ({ waitUntil } = require("@vercel/functions")); } catch (e) { /* fall back to doing the work before replying */ }
@@ -52,6 +52,9 @@ async function handle(p, action) {
     if (action.action_id === "book_submit" && isSessionDm) {
       if (!sessionId) { await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: "Pick a session first, then tap Submit." }); return; }
       const [s] = await db(`training_sessions?id=eq.${encodeURIComponent(sessionId)}&select=id,status,capacity,session_date,start_time,room,session_enrollments(id)`);
+      if (s && s.session_date <= today()) {
+        await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: "That session is today or already passed. Pick a later session, or tap No session fits." }); return;
+      }
       if (!s || s.status !== "open" || (s.session_enrollments || []).length >= s.capacity) {
         await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: "That session is full or closed now. Pick another one." }); return;
       }
@@ -81,6 +84,9 @@ async function handle(p, action) {
       if (!date || !time) {
         await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: `Pick ${!date && !time ? "a date and a time" : !date ? "a date" : "a time"} first, then tap Submit.` });
         return;
+      }
+      if (date <= today()) {
+        await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: `Same-day booking isn't possible. Pick ${fmtDay(addDays(today(), 1))} or later.` }); return;
       }
       // Claim it first so two managers pressing Submit at once can't both book
       const claimed = await db(sameCycle, { method: "PATCH", prefer: "return=representation",
