@@ -264,7 +264,7 @@ async function confirmEid(empId, auto, ohcAvailable) {
     }
   }
   if (auto || ohcAvailable) return "";
-  // Ask the supervisors on Slack to pick an OHC slot
+  // Ask the supervisors on Slack to pick an OHC appointment date (next 14 days)
   try {
     const { data } = await sb.auth.getSession();
     const token = data && data.session && data.session.access_token;
@@ -2128,8 +2128,8 @@ sb.auth.onAuthStateChange(async (event, sbSession) => {
   }
 });
 
-// ── Group training sessions and OHC slots ───────────────────────────────
-const SESSION_TYPES = { UAE: ["bfs", "ohc", "fsc", "fac", "pic"] };
+// ── Group training sessions (BFS, FSC, FAC, PIC) ─────────────────────────────
+const SESSION_TYPES = { UAE: ["bfs", "fsc", "fac", "pic"] };
 const SESSION_ADMINS = ["m.illikkal@calo.app"];
 const canManageSessions = () => Boolean(session && SESSION_ADMINS.includes((session.email || "").toLowerCase()));
 const sessionTypes = () => SESSION_TYPES[MARKET] || [];
@@ -2141,7 +2141,7 @@ function ensureSessionsView() {
   const host = document.getElementById("dashboard")?.parentElement;
   if (!after || !host) return;
   const tab = document.createElement("button");
-  tab.className = "nav-tab"; tab.type = "button"; tab.dataset.view = "sessions"; tab.textContent = "🎓 Sessions & slots";
+  tab.className = "nav-tab"; tab.type = "button"; tab.dataset.view = "sessions"; tab.textContent = "🎓 Sessions";
   after.insertAdjacentElement("afterend", tab);
   tab.addEventListener("click", () => { showView("sessions"); loadSessions(); });
   const times = [];
@@ -2149,14 +2149,14 @@ function ensureSessionsView() {
   const sec = document.createElement("section");
   sec.id = "sessions"; sec.className = "view";
   sec.innerHTML = `
-    <div class="section-heading"><div><h2>Training sessions and OHC slots</h2>
-      <p>Supervisors pick one of these in Slack instead of a free date, and are only asked once an open one exists. For OHC renewals they only see slots in the 14 days up to expiry.</p></div>
+    <div class="section-heading"><div><h2>Training sessions</h2>
+      <p>Supervisors pick one of these in Slack instead of a free date. People due within 14 days are only asked once an open session exists.</p></div>
       <button id="sesRefresh" class="secondary-btn" type="button">Refresh</button></div>
     ${canManageSessions() ? `<section class="panel"><form id="sesForm" class="employee-quick-form">
       <label>Certificate<select name="type" required>${sessionTypes().map(t => `<option value="${t}">${escHtml(CERTIFICATES[t].label)}</option>`).join("")}</select></label>
       <label>Date<input type="date" name="date" required min="${new Date().toISOString().slice(0, 10)}"></label>
       <label>Start time<select name="time" required>${times.map(t => `<option value="${t}"${t === "09:00" ? " selected" : ""}>${fmtTime12(t)}</option>`).join("")}</select></label>
-      <label>Room<input name="room" placeholder="e.g. Training Room or clinic" maxlength="60"></label>
+      <label>Room<input name="room" placeholder="e.g. Training Room" maxlength="60"></label>
       <label>Seats<input type="number" name="capacity" min="1" max="200" value="15" required></label>
       <button class="primary-btn" type="submit">Create session</button>
     </form></section>` : ""}
@@ -2216,7 +2216,7 @@ function renderSessions() {
   document.getElementById("sesNeeds").innerHTML = sessionTypes().map(t => {
     const list = state.employees.filter(e => {
       const c = e.certificates[t];
-      return certApplies(e, t) && c && c.expiryDate && !c.scheduledDate && !booked.has(e._certIds[t]) && daysUntil(c.expiryDate) <= 30;
+      return c && c.expiryDate && !c.scheduledDate && !booked.has(e._certIds[t]) && daysUntil(c.expiryDate) <= 30;
     }).sort((a, b) => a.certificates[t].expiryDate.localeCompare(b.certificates[t].expiryDate));
     if (!list.length) return "";
     const open = sessionsCache.list.filter(x => x.cert_type === t && x.status === "open" && x.session_date > today && x.session_enrollments.length < x.capacity);
@@ -2279,17 +2279,15 @@ async function onSessionAction(ev) {
       const years = CERTIFICATES[s.cert_type].validYears;
       for (const en of s.session_enrollments) {
         const came = ticked.has(en.id);
-        if (!came) await releaseEnrollment(en, `No-show ${s.session_date}`);
-        // OHC attendance leaves the booking in place: saving the new card sets the real expiry
-        else if (s.cert_type !== "ohc") {
+        if (came) {
           const { error } = await sb.from("certificates").update({ issue_date: s.session_date, expiry_date: calcExpiry(s.session_date, years),
             scheduled_date: null, scheduled_time: null, schedule_note: null, updated_at: new Date().toISOString() }).eq("id", en.certificate_id);
           if (error) throw error;
-        }
+        } else await releaseEnrollment(en, `No-show ${s.session_date}`);
         await sb.from("session_enrollments").update({ attended: came }).eq("id", en.id);
       }
       const { error } = await sb.from("training_sessions").update({ status: "done" }).eq("id", s.id); if (error) throw error;
-      showToast(`Attendance saved: ${ticked.size} attended, ${s.session_enrollments.length - ticked.size} no-show.${s.cert_type === "ohc" ? " Save each new card to update expiry." : ""}`);
+      showToast(`Attendance saved: ${ticked.size} attended, ${s.session_enrollments.length - ticked.size} no-show.`);
       openRosterId = null;
     }
     await loadFromSupabase(); renderAll(); loadSessions();
