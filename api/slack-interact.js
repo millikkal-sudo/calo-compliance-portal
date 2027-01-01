@@ -49,14 +49,15 @@ async function handle(p, action) {
 
     const sessionId = p.state?.values?.book?.book_session?.selected_option?.value;
     const isSessionDm = p.state?.values?.book && "book_session" in p.state.values.book;
+    const noun = type === "ohc" ? "slot" : "session";
     if (action.action_id === "book_submit" && isSessionDm) {
-      if (!sessionId) { await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: "Pick a session first, then tap Submit." }); return; }
+      if (!sessionId) { await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: `Pick a ${noun} first, then tap Submit.` }); return; }
       const [s] = await db(`training_sessions?id=eq.${encodeURIComponent(sessionId)}&select=id,status,capacity,session_date,start_time,room,session_enrollments(id)`);
       if (s && s.session_date <= today()) {
-        await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: "That session is today or already passed. Pick a later session, or tap No session fits." }); return;
+        await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: `That ${noun} is today or already passed. Pick a later one, or tap No ${noun} fits.` }); return;
       }
       if (!s || s.status !== "open" || (s.session_enrollments || []).length >= s.capacity) {
-        await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: "That session is full or closed now. Pick another one." }); return;
+        await reply(p.response_url, { response_type: "ephemeral", replace_original: false, text: `That ${noun} is full or closed now. Pick another one.` }); return;
       }
       const claimed = await db(sameCycle, { method: "PATCH", prefer: "return=representation",
         body: { status: "booked", booked_date: s.session_date, booked_time: s.start_time, responded_by: p.user?.id, responded_at: nowIso } });
@@ -68,16 +69,21 @@ async function handle(p, action) {
       await db("session_enrollments", { method: "POST", body: { session_id: s.id, certificate_id: r.certificate_id, employee_id: cert.employee_id, request_id: r.id, enrolled_by: picker, enrolled_via: "slack" } });
       await db(`certificates?id=eq.${r.certificate_id}`, { method: "PATCH", body: {
         scheduled_date: s.session_date, scheduled_time: s.start_time, schedule_note: `Session ${sessionLabel(s)} · via Slack by ${picker}`, updated_at: nowIso } });
-      if (!isTest) await postToThread(r.market, `🎓 *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · session *${sessionLabel(s)}* · scheduled by ${picker}`, type, { tag: false });
+      const slotPost = isNew
+        ? `🆕 *New joiner OHC: please prepare the application form and book* · *${e.name}* (${e.employee_id}, ${e.department}) · slot *${sessionLabel(s)}* · scheduled by ${picker}`
+        : type === "ohc"
+          ? `✅ *Please book:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · slot *${sessionLabel(s)}* · expires ${fmt(r.expiry_date)} · scheduled by ${picker}`
+          : `🎓 *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · session *${sessionLabel(s)}* · scheduled by ${picker}`;
+      if (!isTest) await postToThread(r.market, slotPost, type, { tag: type === "ohc" });
       await reply(p.response_url, done(`✅ *Seat reserved:* *${e.name}* · ${label} · *${sessionLabel(s)}*.${isTest ? "\n🧪 Test: nothing was posted to the group." : ""}`));
       await closeDms(claimed.map(x => x.dm_messages), p.message?.ts, `✅ Scheduled by ${picker}: *${e.name}* · ${label} · ${sessionLabel(s)}. Nothing to do.`);
     } else if (action.action_id === "book_nosession") {
       const claimed = await db(sameCycle, { method: "PATCH", prefer: "return=representation",
         body: { status: "no_session", responded_by: p.user?.id, responded_at: nowIso } });
       if (!claimed.length) { await reply(p.response_url, done(`Already handled by someone else: *${e.name}* · ${label}.`)); return; }
-      if (!isTest) await postToThread(r.market, `📅 *No session fits:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · expires ${fmt(r.expiry_date)} · said by ${picker}. Please add a session or book directly.`, type);
-      await reply(p.response_url, done(`Noted: *${e.name}* · ${label}. The training team will add a session.`));
-      await closeDms(claimed.map(x => x.dm_messages), p.message?.ts, `${picker} said no session fits: *${e.name}* · ${label}. Nothing to do.`);
+      if (!isTest) await postToThread(r.market, `📅 *No ${noun} fits:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · ${isNew ? "new joiner" : `expires ${fmt(r.expiry_date)}`} · said by ${picker}. Please add a ${noun} or book directly.`, type);
+      await reply(p.response_url, done(`Noted: *${e.name}* · ${label}. ${type === "ohc" ? "HR will add a slot or book directly." : "The training team will add a session."}`));
+      await closeDms(claimed.map(x => x.dm_messages), p.message?.ts, `${picker} said no ${noun} fits: *${e.name}* · ${label}. Nothing to do.`);
     } else if (action.action_id === "book_submit") {
       const date = p.state?.values?.book?.book_date?.selected_option?.value;
       const time = p.state?.values?.book?.book_time?.selected_option?.value;

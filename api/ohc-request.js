@@ -1,5 +1,5 @@
 // Called by the portal right after "✓ Emirates ID received".
-// Starts the Slack request: supervisors pick an OHC appointment date in the next 14 days.
+// Starts the Slack request: supervisors pick one of the open OHC slots.
 // Security: the caller must send their portal login token, and be allowed to confirm Emirates IDs.
 const { db, startNewOhcRequest } = require("./_lib");
 const SUPABASE_URL = "https://iflquskysqchhbywvmow.supabase.co";

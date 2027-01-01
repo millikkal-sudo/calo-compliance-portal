@@ -5,7 +5,7 @@
 //   HR gets it in the monthly thread.
 // Everyone who has the DM can still answer until someone does; first answer wins.
 // Test in a browser: /api/schedule-requests?key=CRON_SECRET&dry=1  -> lists what would happen, sends nothing
-const { isSessionType, openSessions, sessionLabel, sessionBlocks, sendCc, timeSelect, db, slack, postToThread, closeDms, newOhcBlocks, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
+const { isSessionType, openSessions, sessionLabel, sessionBlocks, slotsFor, sendCc, timeSelect, db, slack, postToThread, closeDms, startNewOhcRequest, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS } = require("./_lib");
 const SMALL_GROUP = 3;
 const SESSION_WINDOW = 30;
 const WAIT_MS = 46 * 3600e3; // "48 hours" measured between two 9am runs, with slack for timing drift
@@ -98,14 +98,12 @@ module.exports = async (req, res) => {
             out.alreadyBookedInPortal.push(who); continue;
           }
           const backup = tierOf(e.department)[2];
-          const sessions = !isNew && isSessionType(market, c.type) ? await openSessions(market, c.type) : null;
+          const sessions = isSessionType(market, c.type) ? slotsFor(await openSessions(market, c.type), c.type, r.expiry_date) : null;
           if (r.level === 1 && backup.length && !(sessions && !sessions.length)) {
             if (dry) { out.passedToBackup.push(`${who} -> ${backup.length} backup`); continue; }
-            const blocks = isNew
-              ? newOhcBlocks({ id: r.id, emp: e, handover: true, now })
-              : sessions
-                ? sessionBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: daysBetween(now, r.expiry_date), handover: true, sessions })
-                : requestBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: daysBetween(now, r.expiry_date), handover: true, now });
+            const blocks = sessions
+              ? sessionBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: r.expiry_date && daysBetween(now, r.expiry_date), handover: true, sessions })
+              : requestBlocks({ id: r.id, emp: e, type: c.type, expiry: r.expiry_date, days: daysBetween(now, r.expiry_date), handover: true, now });
             const dms = await dmAll(backup, isNew ? `New joiner needs an OHC (passed to you): ${e.name}` : `Renewal date needed (passed to you): ${e.name} · ${(c.type || "").toUpperCase()}`, blocks, who, out);
             if (dms.length) {
               await db(`schedule_requests?id=eq.${r.id}`, { method: "PATCH", body: { level: 2, level_at: new Date().toISOString(), dm_messages: [...(r.dm_messages || []), ...dms], dm_failed: [...(r.dm_failed || []), ...dms.failed] } });
@@ -116,7 +114,8 @@ module.exports = async (req, res) => {
           if (!isNew && r.level < 3 && isSessionType(market, c.type)) {
             const asked = [...new Set((r.dm_messages || []).filter(d => !d.cc).map(d => d.user))];
             const bosses = escalationManagers(e.department).filter(id => !asked.includes(id));
-            await postToThread(market, `⏰ *No session picked in 48h:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · expires ${fmt(r.expiry_date)}\n${asked.map(id => `<@${id}>`).join(" ")} please pick a session from your DM.${bosses.length ? `\ncc ${bosses.map(id => `<@${id}>`).join(" ")}` : ""}`, c.type, { tag: false });
+            const noun = c.type === "ohc" ? "slot" : "session";
+            await postToThread(market, `⏰ *No ${noun} picked in 48h:* *${e.name}* (${e.employee_id}, ${e.department}) · ${label} · expires ${fmt(r.expiry_date)}\n${asked.map(id => `<@${id}>`).join(" ")} please pick a ${noun} from your DM.${bosses.length ? `\ncc ${bosses.map(id => `<@${id}>`).join(" ")}` : ""}`, c.type, { tag: false });
             await db(`schedule_requests?id=eq.${r.id}`, { method: "PATCH", body: { level: 3, level_at: new Date().toISOString() } });
             out.toHR.push(`${who} (tagged supervisors in thread)`); continue;
           }
@@ -154,12 +153,13 @@ module.exports = async (req, res) => {
         const first = t[1].length ? t[1] : t[2];
         const level = t[1].length ? 1 : 2;
         let sessions = null;
-        if (isSessionType(market, c.type) && groupSize[`${c.type}|${(emp.department || "").trim().toLowerCase()}`] <= SMALL_GROUP) {
+        if (c.type !== "ohc" && isSessionType(market, c.type) && groupSize[`${c.type}|${(emp.department || "").trim().toLowerCase()}`] <= SMALL_GROUP) {
           (small[c.type] = small[c.type] || []).push(emp); out.assignInPortal.push(who); continue;
         }
         if (first.length && isSessionType(market, c.type)) {
-          sessions = sessionCache[c.type] = sessionCache[c.type] || await openSessions(market, c.type);
-          if (!sessions.length) { (needs[c.type] = needs[c.type] || []).push(emp); out.needsSession.push(who); continue; }
+          sessionCache[c.type] = sessionCache[c.type] || await openSessions(market, c.type);
+          sessions = slotsFor(sessionCache[c.type], c.type, c.expiry_date);
+          if (!sessions.length) { (needs[c.type] = needs[c.type] || []).push({ ...emp, expiry: c.expiry_date }); out.needsSession.push(who); continue; }
         }
         if (dry) { (first.length ? out.firstAsk : out.noManager).push(`${who} -> ${first.length ? first.length + " manager(s)" : emp.department}`); continue; }
         try {
@@ -189,7 +189,8 @@ module.exports = async (req, res) => {
       }
       if (!dry) for (const [type, list] of Object.entries(needs)) {
         try {
-          await postToThread(market, `📅 *No open ${CERT_LABELS[type] || type.toUpperCase()} session* for ${list.length} ${list.length === 1 ? "person" : "people"} due in the next ${SESSION_WINDOW} days. Create a session in the portal and supervisors get asked tomorrow:\n${list.map(e => `• ${e.name} (${e.employee_id}, ${e.department})`).join("\n")}`, type);
+          const noun = type === "ohc" ? "slot" : "session";
+          await postToThread(market, `📅 *No open ${CERT_LABELS[type] || type.toUpperCase()} ${noun}* for ${list.length} ${list.length === 1 ? "person" : "people"} due in the next ${SESSION_WINDOW} days. Create a ${noun} in the portal and supervisors get asked tomorrow:\n${list.map(e => `• ${e.name} (${e.employee_id}, ${e.department})${type === "ohc" ? ` · expires ${fmt(e.expiry)}` : ""}`).join("\n")}`, type);
         } catch (err) { out.errors.push(`needs session ${type}: ${err.message}`); }
       }
 
@@ -208,17 +209,17 @@ module.exports = async (req, res) => {
         }
       } catch (err) { out.errors.push(`roster: ${err.message}`); }
 
-      // ── 3. Safety net: Emirates ID confirmed in the last 7 days but no OHC request went out ──
+      // ── 3. Safety net: Emirates ID confirmed in the last 30 days but no OHC request went out ──
       if (market === "UAE") {
         try {
-          const since = new Date(Date.now() - 7 * 864e5).toISOString();
+          const since = new Date(Date.now() - 30 * 864e5).toISOString();
           const joiners = await db(`employees?select=id,name,employee_id,department,eid_confirmed_by&market=eq.${market}&eid_confirmed=eq.true&eid_confirmed_at=gte.${since}`);
           const manual = joiners.filter(j => !String(j.eid_confirmed_by || "").startsWith("auto"));
           if (manual.length) {
-            const ohc = await db(`certificates?select=id,employee_id,issue_date&type=eq.ohc&employee_id=in.(${manual.map(j => j.id).join(",")})`);
+            const ohc = await db(`certificates?select=id,employee_id,issue_date,scheduled_date&type=eq.ohc&employee_id=in.(${manual.map(j => j.id).join(",")})`);
             const asked = ohc.length ? await db(`schedule_requests?select=certificate_id&stage=eq.new&certificate_id=in.(${ohc.map(c => c.id).join(",")})`) : [];
             for (const c of ohc) {
-              if (c.issue_date || asked.some(a => a.certificate_id === c.id)) continue;
+              if (c.issue_date || c.scheduled_date || asked.some(a => a.certificate_id === c.id)) continue;
               const j = manual.find(x => x.id === c.employee_id);
               if (dry) { out.newJoinerOhc.push(`${j.name} (retry)`); continue; }
               try { out.newJoinerOhc.push(`${j.name}: ${await startNewOhcRequest({ market, emp: j, certId: c.id })}`); }
