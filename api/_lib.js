@@ -103,6 +103,26 @@ async function dmUsers(users, text, blocks) {
   return { dms, errors };
 }
 
+// New joiner OHC: Emirates ID confirmed, supervisors pick an appointment date in the next 14 days
+function newOhcBlocks({ id, emp, handover, now }) {
+  const options = Array.from({ length: 14 }, (_, i) => {
+    const d = addDays(now, i + 1);
+    return { text: { type: "plain_text", text: fmtDay(d) }, value: d };
+  });
+  const lead = handover ? "⏰ *Passed to you* · no reply from the first managers in 48 hours\n" : "";
+  return [
+    { type: "section", text: { type: "mrkdwn", text:
+      `${lead}🆕 *New joiner needs an OHC* · Emirates ID received\n*${emp.name}* (${emp.employee_id}, ${emp.department})\nPick a date and time in the next two weeks for the OHC appointment. HR will prepare the application form.` } },
+    { type: "actions", block_id: "book", elements: [
+      { type: "static_select", action_id: "book_date", placeholder: { type: "plain_text", text: "Choose a date" }, options },
+      timeSelect(),
+      { type: "button", action_id: "book_submit", style: "primary", text: { type: "plain_text", text: "Submit" }, value: id },
+      { type: "button", action_id: "book_decline", text: { type: "plain_text", text: "Can't, needs HR" }, value: id },
+    ] },
+    { type: "context", elements: [{ type: "mrkdwn", text: "Calo Compliance Portal · your pick marks the OHC as Scheduled in the portal" }] },
+  ];
+}
+
 // Start the new-joiner OHC request (once per OHC record). Returns a short status string.
 async function startNewOhcRequest({ market, emp, certId }) {
   const existing = await db(`schedule_requests?certificate_id=eq.${certId}&stage=eq.new&select=id`);
@@ -115,14 +135,9 @@ async function startNewOhcRequest({ market, emp, certId }) {
     await postToThread(market, `⚠️ *No manager set for ${emp.department}*. New joiner needs an OHC, please book directly: *${emp.name}* (${emp.employee_id})`, "ohc");
     return "no manager set, sent to HR";
   }
-  const slots = await openSessions(market, "ohc");
-  if (!slots.length) {
-    await postToThread(market, `📅 *No open OHC slot* for new joiner *${emp.name}* (${emp.employee_id}, ${emp.department}). Add a slot in the portal and supervisors get asked at the next 9 AM run.`, "ohc");
-    return "no open OHC slot, HR asked to add one";
-  }
   const [row] = await db("schedule_requests", { method: "POST", prefer: "return=representation",
     body: { certificate_id: certId, market, stage: "new", expiry_date: null, status: "sent", level } });
-  const blocks = sessionBlocks({ id: row.id, emp, type: "ohc", expiry: null, handover: false, sessions: slots });
+  const blocks = newOhcBlocks({ id: row.id, emp, handover: false, now: today() });
   const { dms, errors } = await dmUsers(first, `New joiner needs an OHC: ${emp.name} (${emp.employee_id})`, blocks);
   const cc = await sendCc(tiers[3].filter(id => !first.includes(id)), { emp, what: "🆕 new joiner OHC appointment", bookers: first, names: tiers.names });
   await db(`schedule_requests?id=eq.${row.id}`, { method: "PATCH", body: { dm_messages: [...dms, ...cc.dms], dm_failed: [...errors, ...cc.errors], slack_channel: dms[0] && dms[0].channel, slack_ts: dms[0] && dms[0].ts } });
@@ -160,7 +175,7 @@ async function sendCc(ccUsers, ctx) {
   return r;
 }
 
-const SESSION_TYPES = { UAE: ["bfs", "ohc", "fsc", "fac", "pic"] };
+const SESSION_TYPES = { UAE: ["bfs", "fsc", "fac", "pic"] };
 const isSessionType = (market, type) => (SESSION_TYPES[market] || []).includes(type);
 
 async function openSessions(market, type) {
@@ -170,18 +185,10 @@ async function openSessions(market, type) {
     .filter(s => s.left > 0)
     .slice(0, 100);
 }
-// OHC visits sit close to expiry so the one-year card isn't cut short
-const OHC_EARLY_DAYS = 14;
-const slotsFor = (sessions, type, expiry) => type !== "ohc" || !expiry || expiry <= today()
-  ? sessions
-  : sessions.filter(s => s.session_date >= addDays(expiry, -OHC_EARLY_DAYS) && s.session_date <= expiry);
 const sessionLabel = s => `${fmtDay(s.session_date)} · ${fmtTime(s.start_time)}${s.room ? " · " + s.room : ""}`;
 
 function sessionBlocks({ id, emp, type, expiry, days, handover, sessions }) {
   const when = days < 0 ? `*expired ${Math.abs(days)} day${days === -1 ? "" : "s"} ago*` : days === 0 ? "expires *today*" : `expires *${fmt(expiry)}* (in ${days} day${days === 1 ? "" : "s"})`;
-  const noun = type === "ohc" ? "slot" : "session";
-  const ask = expiry ? `${CERT_LABELS[type] || type.toUpperCase()} ${when}.\nPick a ${type === "ohc" ? "slot" : "training session"} for them.`
-    : "🆕 New joiner needs an OHC · Emirates ID received.\nPick a slot for them.";
   const lead = handover ? "⏰ *Passed to you* · no reply from the first managers in 48 hours\n" : "";
   const options = sessions.map(s => ({
     text: { type: "plain_text", text: `${sessionLabel(s)} · ${s.left} seat${s.left === 1 ? "" : "s"} left`.slice(0, 75) },
@@ -189,14 +196,14 @@ function sessionBlocks({ id, emp, type, expiry, days, handover, sessions }) {
   }));
   return [
     { type: "section", text: { type: "mrkdwn", text:
-      `${lead}*${emp.name}* (${emp.employee_id}, ${emp.department})\n${ask}` } },
+      `${lead}*${emp.name}* (${emp.employee_id}, ${emp.department})\n${CERT_LABELS[type] || type.toUpperCase()} ${when}.\nPick a training session for them.` } },
     { type: "actions", block_id: "book", elements: [
-      { type: "static_select", action_id: "book_session", placeholder: { type: "plain_text", text: `Choose a ${noun}` }, options },
+      { type: "static_select", action_id: "book_session", placeholder: { type: "plain_text", text: "Choose a session" }, options },
       { type: "button", action_id: "book_submit", style: "primary", text: { type: "plain_text", text: "Submit" }, value: id },
-      { type: "button", action_id: "book_nosession", text: { type: "plain_text", text: `No ${noun} fits` }, value: id },
+      { type: "button", action_id: "book_nosession", text: { type: "plain_text", text: "No session fits" }, value: id },
     ] },
     { type: "context", elements: [{ type: "mrkdwn", text: "Calo Compliance Portal · your pick reserves a seat and marks it Scheduled" }] },
   ];
 }
 
-module.exports = { SESSION_TYPES, isSessionType, openSessions, sessionLabel, sessionBlocks, slotsFor, ccBlocks, sendCc, fmtTime, TIME_OPTIONS, timeSelect, managersFor, dmUsers, startNewOhcRequest, db, slack, postToThread, closeDms, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS };
+module.exports = { SESSION_TYPES, isSessionType, openSessions, sessionLabel, sessionBlocks, ccBlocks, sendCc, fmtTime, TIME_OPTIONS, timeSelect, managersFor, dmUsers, newOhcBlocks, startNewOhcRequest, db, slack, postToThread, closeDms, today, addDays, daysBetween, fmt, fmtDay, CERT_LABELS };
